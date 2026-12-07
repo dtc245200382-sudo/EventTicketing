@@ -1,20 +1,28 @@
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.SignalR;
 
-sealed class BookingHub(ConcurrentDictionary<Guid, BookingDto> bookings) : Hub
+public sealed class BookingHub(
+    ConcurrentDictionary<Guid, Booking> bookings) : Hub
 {
-    public Task WatchBooking(Guid bookingId)
+    public async Task WatchBooking(Guid bookingId)
     {
+        // Kiểm tra booking có tồn tại không
         if (!bookings.ContainsKey(bookingId))
         {
-            throw new HubException("Không tìm thấy yêu cầu đặt vé.");
+            throw new HubException(
+                "Không tìm thấy yêu cầu đặt vé."
+            );
         }
 
-        return Groups.AddToGroupAsync(
+        // Tham gia group theo booking ID
+        await Groups.AddToGroupAsync(
             Context.ConnectionId,
-            GroupName(bookingId),
-            Context.ConnectionAborted);
+            GroupName(bookingId)
+        );
     }
 
-    internal static string GroupName(Guid bookingId) => $"booking:{bookingId:D}";
+    internal static string GroupName(Guid bookingId)
+    {
+        return $"booking:{bookingId:D}";
+    }
 }

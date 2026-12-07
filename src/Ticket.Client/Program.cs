@@ -1,85 +1,175 @@
-﻿using System.Net;
-using System.Net.Http.Json;
+﻿using System.Net.Http.Json;
 using Microsoft.AspNetCore.SignalR.Client;
+using System.Text.Json;
 
-var apiUrl = new Uri(args.Length > 0 ? args[0] : "http://localhost:5007");
+var apiBaseUrl = args.Length > 0
+    ? args[0].TrimEnd('/')
+    : "http://localhost:5007";
 
-using var http = new HttpClient { BaseAddress = apiUrl };
+using var http = new HttpClient
+{
+    BaseAddress = new Uri(apiBaseUrl)
+};
+
+var jsonOptions = new JsonSerializerOptions
+{
+    WriteIndented = true
+};
+
+
+// 1. Lấy danh sách sự kiện
+Console.WriteLine("=== EVENT LIST ===");
+
+var events = await http.GetFromJsonAsync<List<EventDto>>(
+    "/events"
+);
+
+if (events == null || events.Count == 0)
+{
+    Console.WriteLine("No events available.");
+    return;
+}
+
+foreach (var ev in events)
+{
+    Console.WriteLine(
+        $"{ev.Id}. {ev.Name} | {ev.Location} | " +
+        $"{ev.TicketPrice:N0} VND | " +
+        $"Available: {ev.AvailableTickets}"
+    );
+}
+
+
+// 2. Tạo booking
+Console.WriteLine("\n=== CREATE BOOKING ===");
+
+var request = new CreateBookingRequest(
+    "SV001",
+    events[0].Id,
+    2
+);
+
+using var response = await http.PostAsJsonAsync(
+    "/bookings",
+    request
+);
+
+if (!response.IsSuccessStatusCode)
+{
+    Console.WriteLine(
+        $"Booking failed: {(int)response.StatusCode}"
+    );
+
+    Console.WriteLine(
+        await response.Content.ReadAsStringAsync()
+    );
+
+    return;
+}
+
+var booking = await response.Content
+    .ReadFromJsonAsync<BookingDto>();
+
+if (booking == null)
+{
+    Console.WriteLine("Cannot read booking response.");
+    return;
+}
+
+Console.WriteLine(
+    JsonSerializer.Serialize(booking, jsonOptions)
+);
+
+
+// 3. Kết nối SignalR
+Console.WriteLine("\n=== SIGNALR CONNECTION ===");
 
 await using var connection = new HubConnectionBuilder()
-    .WithUrl(new Uri(apiUrl, "/hubs/bookings"))
+    .WithUrl($"{apiBaseUrl}/hubs/bookings")
     .WithAutomaticReconnect()
     .Build();
 
-var confirmedNotification = new TaskCompletionSource(
-    TaskCreationOptions.RunContinuationsAsynchronously);
-
-using var subscription = connection.On<BookingStatusMessage>(
-    "BookingStatusChanged", message =>
+connection.On<BookingStatusMessage>(
+    "BookingStatusChanged",
+    updated =>
     {
         Console.WriteLine(
-            $"Thông báo SignalR: {message.BookingId} → {message.Status}");
+            $"\n[REALTIME] Booking: {updated.BookingId}"
+        );
 
-        if (message.Status == "Confirmed")
-        {
-            confirmedNotification.TrySetResult();
-        }
-    });
+        Console.WriteLine(
+            $"Status: {updated.Status}"
+        );
+
+        Console.WriteLine(
+            $"Updated: {updated.UpdatedAt:HH:mm:ss}"
+        );
+    }
+);
 
 await connection.StartAsync();
-Console.WriteLine("Đã kết nối SignalR.");
 
-var events = await http.GetFromJsonAsync<List<EventDto>>("/events");
-var selectedEvent = events?.FirstOrDefault();
+await connection.InvokeAsync(
+    "WatchBooking",
+    booking.Id
+);
 
-if (selectedEvent is null)
+Console.WriteLine("Watching booking status...");
+
+
+// 4. Theo dõi trạng thái qua REST API
+Console.WriteLine("\n=== BOOKING DETAILS ===");
+
+for (int i = 0; i < 6; i++)
 {
-    Console.WriteLine("Không có sự kiện để đặt vé.");
-    return;
+    var latest = await http.GetFromJsonAsync<BookingDto>(
+        $"/bookings/{booking.Id}"
+    );
+
+    if (latest != null)
+    {
+        Console.WriteLine(
+            $"Booking: {latest.Id} | Status: {latest.Status}"
+        );
+
+        if (latest.Status == "Confirmed")
+            break;
+    }
+
+    await Task.Delay(1000);
 }
 
-Console.WriteLine($"Chọn sự kiện: {selectedEvent.Name}");
+Console.WriteLine("\nPress Enter to exit.");
+Console.ReadLine();
 
-var request = new CreateBookingRequest(selectedEvent.Id, "SV001", 2);
-using var response = await http.PostAsJsonAsync("/bookings", request);
 
-if (response.StatusCode != HttpStatusCode.Created)
-{
-    Console.Error.WriteLine(await response.Content.ReadAsStringAsync());
-    return;
-}
+// DTOs
+public record EventDto(
+    int Id,
+    string Name,
+    string Location,
+    decimal TicketPrice,
+    int AvailableTickets
+);
 
-var booking = await response.Content.ReadFromJsonAsync<BookingDto>();
-if (booking is null)
-{
-    Console.Error.WriteLine("Không đọc được booking vừa tạo.");
-    return;
-}
+public record BookingDto(
+    Guid Id,
+    string UserId,
+    int EventId,
+    int Quantity,
+    decimal TotalPrice,
+    string Status,
+    DateTime CreatedAt
+);
 
-Console.WriteLine($"Đã tạo booking: {booking.Id}");
-Console.WriteLine($"Trạng thái REST ban đầu: {booking.Status}");
+public record CreateBookingRequest(
+    string UserId,
+    int EventId,
+    int Quantity
+);
 
-await connection.InvokeAsync("WatchBooking", booking.Id);
-Console.WriteLine("Đang chờ thông báo trạng thái từ API...");
-
-var completed = await Task.WhenAny(
-    confirmedNotification.Task,
-    Task.Delay(TimeSpan.FromSeconds(10)));
-
-if (completed != confirmedNotification.Task)
-{
-    Console.WriteLine("Hết thời gian chờ thông báo Confirmed.");
-}
-
-var latestBooking = await http.GetFromJsonAsync<BookingDto>(
-    $"/bookings/{booking.Id}");
-
-Console.WriteLine($"Trạng thái đọc lại bằng REST: {latestBooking?.Status}");
-
-record EventDto(int Id, string Name, int RemainingTickets);
-record CreateBookingRequest(int EventId, string UserId, int Quantity);
-record BookingDto(
-    Guid Id, int EventId, string UserId, int Quantity,
-    string Status, DateTimeOffset CreatedAt);
-record BookingStatusMessage(
-    Guid BookingId, string Status, DateTimeOffset UpdatedAt);
+public record BookingStatusMessage(
+    Guid BookingId,
+    string Status,
+    DateTime UpdatedAt
+);
