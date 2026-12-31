@@ -1,0 +1,18 @@
+syntax = "proto3";
+option csharp_namespace = "Ticket.Catalog";
+package ticket.v1;
+
+service EventCatalog {
+  rpc GetEvent (EventRequest) returns (EventInfo);
+  rpc ListEvents (ListRequest) returns (stream EventInfo);
+}
+
+message EventRequest { int32 id = 1; }
+message ListRequest {}
+message EventInfo {
+  int32 id = 1;
+  string name = 2;
+  string location = 3;
+  int64 price_vnd = 4;
+  int32 capacity = 5;
+}

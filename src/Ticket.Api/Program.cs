@@ -1,18 +1,17 @@
+using Grpc.Core;
+using Ticket.Catalog;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.SignalR;
 using System.Collections.Concurrent;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Kho dữ liệu sự kiện
-var events = new ConcurrentDictionary<int, Event>();
+builder.Services.AddGrpcClient<EventCatalog.EventCatalogClient>(options =>
+    options.Address = new Uri("http://localhost:5105"));
 
-events.TryAdd(1, new Event(
-    1, "Music Festival 2026",
-    "Hanoi", 500000, 100));
-
-events.TryAdd(2, new Event(
-    2, "Technology Conference",
-    "Ho Chi Minh City", 300000, 50));
+// Một API giữ tồn kho. Chỉ khởi tạo một lần cho mỗi mã sự kiện.
+var inventory = new ConcurrentDictionary<int, Stock>();
+Stock StockOf(EventInfo e) => inventory.GetOrAdd(e.Id, _ => new Stock(e.Capacity));
 
 // Kho dữ liệu booking
 var bookings = new ConcurrentDictionary<Guid, Booking>();
@@ -24,6 +23,24 @@ builder.Services.AddSingleton(bookings);
 builder.Services.AddSignalR();
 
 var app = builder.Build();
+app.MapHistory(bookings);
+app.Use(async (context, next) =>
+{
+    try { await next(); }
+    catch (RpcException ex) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = ex.StatusCode switch
+        {
+            StatusCode.NotFound => 404,
+            StatusCode.DeadlineExceeded => 504,
+            _ => 503
+        };
+        await context.Response.WriteAsJsonAsync(new {
+            message = context.Response.StatusCode == 404
+                ? "Event not found." : "Event service unavailable."
+        });
+    }
+});
 
 // GET: Trang chủ
 app.MapGet("/", () => Results.Ok(new
@@ -37,30 +54,33 @@ app.MapGet("/", () => Results.Ok(new
         "/bookings",
         "/bookings/{id}",
         "/users/{userId}/bookings",
-        "/hubs/bookings"
+        "/hubs/bookings",
+        "/graphql"
     }
 }));
 
 // GET: Danh sách sự kiện
-app.MapGet("/events", () =>
+app.MapGet("/events", async (EventCatalog.EventCatalogClient catalog, CancellationToken ct) =>
 {
-    return Results.Ok(events.Values);
+    using var call = catalog.ListEvents(new ListRequest(),
+        deadline: DateTime.UtcNow.AddSeconds(3), cancellationToken: ct);
+    var result = new List<Event>();
+    await foreach (var item in call.ResponseStream.ReadAllAsync(ct))
+        result.Add(StockOf(item).Snapshot(item));
+    return result;
 });
 
-// GET: Chi tiết sự kiện
-app.MapGet("/events/{id:int}", (int id) =>
+app.MapGet("/events/{id:int}", async (int id, EventCatalog.EventCatalogClient catalog,
+    CancellationToken ct) =>
 {
-    return events.TryGetValue(id, out var ev)
-        ? Results.Ok(ev)
-        : Results.NotFound(new
-        {
-            message = "Event not found."
-        });
+    var item = await GetEventAsync(catalog, id, ct);
+    return StockOf(item).Snapshot(item);
 });
 
 // POST: Tạo booking
 app.MapPost("/bookings", async (
     CreateBookingRequest request,
+    EventCatalog.EventCatalogClient catalog, CancellationToken ct,
     IHubContext<BookingHub> hub) =>
 {
     if (string.IsNullOrWhiteSpace(request.UserId))
@@ -79,13 +99,9 @@ app.MapPost("/bookings", async (
         });
     }
 
-    if (!events.TryGetValue(request.EventId, out var ev))
-    {
-        return Results.NotFound(new
-        {
-            message = "Event not found."
-        });
-    }
+    // Chốt giá từ gRPC trước khi khóa tồn kho.
+    var item = await GetEventAsync(catalog, request.EventId, ct);
+    var ev = StockOf(item);
 
     Booking booking;
 
@@ -109,9 +125,10 @@ app.MapPost("/bookings", async (
             request.UserId,
             request.EventId,
             request.Quantity,
-            request.Quantity * ev.TicketPrice,
+            request.Quantity * (decimal)item.PriceVnd,
             "Pending",
-            DateTime.UtcNow
+            DateTime.UtcNow,
+            ev.Snapshot(item)
         );
 
         bookings.TryAdd(booking.Id, booking);
@@ -215,29 +232,22 @@ static async Task UpdateStatusAsync(
 }
 
 
-// Models
-public class Event
-{
-    public int Id { get; set; }
-    public string Name { get; set; }
-    public string Location { get; set; }
-    public decimal TicketPrice { get; set; }
-    public int AvailableTickets { get; set; }
+static async Task<EventInfo> GetEventAsync(EventCatalog.EventCatalogClient catalog,
+    int id, CancellationToken ct) =>
+    await catalog.GetEventAsync(new EventRequest { Id = id },
+        deadline: DateTime.UtcNow.AddSeconds(3), cancellationToken: ct);
 
-    public Event(
-        int id,
-        string name,
-        string location,
-        decimal ticketPrice,
-        int availableTickets)
+public sealed class Stock(int capacity)
+{
+    public int AvailableTickets = capacity;
+    public Event Snapshot(EventInfo item)
     {
-        Id = id;
-        Name = name;
-        Location = location;
-        TicketPrice = ticketPrice;
-        AvailableTickets = availableTickets;
+        lock (this)
+            return new Event(item.Id, item.Name, item.Location, item.PriceVnd, AvailableTickets);
     }
 }
+
+public record Event(int Id, string Name, string Location, decimal TicketPrice, int AvailableTickets);
 
 public record Booking(
     Guid Id,
@@ -246,7 +256,8 @@ public record Booking(
     int Quantity,
     decimal TotalPrice,
     string Status,
-    DateTime CreatedAt
+    DateTime CreatedAt,
+    [property: JsonIgnore] Event Event
 );
 
 public record CreateBookingRequest(

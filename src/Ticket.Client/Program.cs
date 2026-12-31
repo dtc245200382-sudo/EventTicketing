@@ -139,6 +139,26 @@ for (int i = 0; i < 6; i++)
     await Task.Delay(1000);
 }
 
+// 5. Chương 4: chỉ lấy các trường cần cho lịch sử.
+Console.WriteLine("\n=== GRAPHQL BOOKING HISTORY ===");
+using var history = await http.PostAsJsonAsync("/graphql", new
+{
+    query = """
+        query History($userId: String!) {
+          bookings(userId: $userId) {
+            id quantity totalPrice status
+            event { name location ticketPrice }
+          }
+        }
+        """,
+    variables = new { userId = booking.UserId }
+});
+history.EnsureSuccessStatusCode();
+var result = await history.Content.ReadFromJsonAsync<JsonElement>();
+Console.WriteLine(JsonSerializer.Serialize(result, jsonOptions));
+if (result.TryGetProperty("errors", out _))
+    Environment.ExitCode = 1;
+
 Console.WriteLine("\nPress Enter to exit.");
 Console.ReadLine();
 
