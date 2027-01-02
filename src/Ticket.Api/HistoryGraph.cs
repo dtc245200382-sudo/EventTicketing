@@ -8,7 +8,9 @@ public record HistoryRequest(string Query, JsonElement? Variables, string? Opera
 
 public static class HistoryGraph
 {
-    public static void MapHistory(this WebApplication app, ConcurrentDictionary<Guid, Booking> bookings)
+    public static void MapHistory(
+    this WebApplication app,
+    Store bookings)
     {
         var root = new ObjectGraphType { Name = "Query" };
         root.Field<NonNullGraphType<ListGraphType<NonNullGraphType<BookingGraph>>>>("bookings")
@@ -18,8 +20,7 @@ public static class HistoryGraph
                 var user = ctx.GetArgument<string>("userId");
                 if (string.IsNullOrWhiteSpace(user))
                     throw new ExecutionError("userId is required.");
-                return bookings.Values.Where(b => b.UserId == user)
-                    .OrderByDescending(b => b.CreatedAt);
+                return bookings.History(user);
             });
 
         var schema = new Schema { Query = root };

@@ -1,5 +1,8 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Ticket.Infrastructure/Ticket.Infrastructure.csproj" />
+    <Project Path="src/Ticket.Worker/Ticket.Worker.csproj" />
+    <Project Path="src/Ticket.Statistics/Ticket.Statistics.csproj" />
     <Project Path="src/Ticket.Api/Ticket.Api.csproj" />
     <Project Path="src/Ticket.Client/Ticket.Client.csproj" />
     <Project Path="src/Ticket.EventService/Ticket.EventService.csproj" />

@@ -1,20 +1,20 @@
-using System.Collections.Concurrent;
 using Microsoft.AspNetCore.SignalR;
 
 public sealed class BookingHub(
-    ConcurrentDictionary<Guid, Booking> bookings) : Hub
+    Store bookings
+) : Hub
 {
     public async Task WatchBooking(Guid bookingId)
     {
-        // Kiểm tra booking có tồn tại không
-        if (!bookings.ContainsKey(bookingId))
+        // Kiểm tra booking trong SQLite
+        if (bookings.Find(bookingId) is null)
         {
             throw new HubException(
                 "Không tìm thấy yêu cầu đặt vé."
             );
         }
 
-        // Tham gia group theo booking ID
+        // Tham gia nhóm SignalR
         await Groups.AddToGroupAsync(
             Context.ConnectionId,
             GroupName(bookingId)

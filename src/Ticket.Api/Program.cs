@@ -1,29 +1,49 @@
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+using System.Text.Json;
 using Grpc.Core;
 using Ticket.Catalog;
-using System.Text.Json.Serialization;
+
 using Microsoft.AspNetCore.SignalR;
-using System.Collections.Concurrent;
+
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddGrpcClient<EventCatalog.EventCatalogClient>(options =>
     options.Address = new Uri("http://localhost:5105"));
 
-// Một API giữ tồn kho. Chỉ khởi tạo một lần cho mỗi mã sự kiện.
-var inventory = new ConcurrentDictionary<int, Stock>();
-Stock StockOf(EventInfo e) => inventory.GetOrAdd(e.Id, _ => new Stock(e.Capacity));
-
-// Kho dữ liệu booking
-var bookings = new ConcurrentDictionary<Guid, Booking>();
-
-// Đăng ký kho booking để BookingHub sử dụng
+var bookings = new Store();
 builder.Services.AddSingleton(bookings);
-
-// SignalR
 builder.Services.AddSignalR();
+await using var rabbit = await new ConnectionFactory().CreateConnectionAsync();
+Event Snapshot(EventInfo item) => new(item.Id, item.Name, item.Location, item.PriceVnd,
+    bookings.Remaining(item.Id, item.Capacity));
 
 var app = builder.Build();
 app.MapHistory(bookings);
+
+// Chương 7: subscriber nhận cả hai loại kết quả và thông báo đúng nhóm.
+await using var sub = await rabbit.CreateChannelAsync();
+await Bus.Declare(sub);
+var hub = app.Services.GetRequiredService<IHubContext<BookingHub>>();
+var consumer = new AsyncEventingBasicConsumer(sub);
+consumer.ReceivedAsync += async (_, ea) =>
+{
+    try
+    {
+        var result = JsonSerializer.Deserialize<Result>(ea.Body.Span) ?? throw new JsonException();
+        await hub.Clients.Group(BookingHub.GroupName(result.BookingId))
+            .SendAsync("BookingStatusChanged", result);
+        Console.WriteLine($"SignalR {result.BookingId}: {result.Status}");
+        await sub.BasicAckAsync(ea.DeliveryTag, false);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        await sub.BasicNackAsync(ea.DeliveryTag, false, ex is not JsonException);
+    }
+};
+await sub.BasicConsumeAsync(Bus.Notifications, false, consumer);
 app.Use(async (context, next) =>
 {
     try { await next(); }
@@ -35,7 +55,8 @@ app.Use(async (context, next) =>
             StatusCode.DeadlineExceeded => 504,
             _ => 503
         };
-        await context.Response.WriteAsJsonAsync(new {
+        await context.Response.WriteAsJsonAsync(new
+        {
             message = context.Response.StatusCode == 404
                 ? "Event not found." : "Event service unavailable."
         });
@@ -66,7 +87,7 @@ app.MapGet("/events", async (EventCatalog.EventCatalogClient catalog, Cancellati
         deadline: DateTime.UtcNow.AddSeconds(3), cancellationToken: ct);
     var result = new List<Event>();
     await foreach (var item in call.ResponseStream.ReadAllAsync(ct))
-        result.Add(StockOf(item).Snapshot(item));
+        result.Add(Snapshot(item));
     return result;
 });
 
@@ -74,200 +95,44 @@ app.MapGet("/events/{id:int}", async (int id, EventCatalog.EventCatalogClient ca
     CancellationToken ct) =>
 {
     var item = await GetEventAsync(catalog, id, ct);
-    return StockOf(item).Snapshot(item);
+    return Snapshot(item);
 });
 
-// POST: Tạo booking
-app.MapPost("/bookings", async (
-    CreateBookingRequest request,
-    EventCatalog.EventCatalogClient catalog, CancellationToken ct,
-    IHubContext<BookingHub> hub) =>
+// Chương 6: tạo đơn rồi gửi công việc cho một Worker.
+app.MapPost("/bookings", async (CreateBookingRequest request,
+    EventCatalog.EventCatalogClient catalog, CancellationToken ct) =>
 {
-    if (string.IsNullOrWhiteSpace(request.UserId))
-    {
-        return Results.BadRequest(new
-        {
-            message = "UserId is required."
-        });
-    }
-
-    if (request.Quantity <= 0)
-    {
-        return Results.BadRequest(new
-        {
-            message = "Quantity must be greater than 0."
-        });
-    }
-
-    // Chốt giá từ gRPC trước khi khóa tồn kho.
+    if (string.IsNullOrWhiteSpace(request.UserId) || request.Quantity <= 0)
+        return Results.BadRequest(new { message = "Kiểm tra người đặt và số vé." });
     var item = await GetEventAsync(catalog, request.EventId, ct);
-    var ev = StockOf(item);
-
-    Booking booking;
-
-    // Khóa theo từng sự kiện để tránh bán vượt tồn kho
-    lock (ev)
+    if (!rabbit.IsOpen) return Results.StatusCode(503);
+    var booking = bookings.Create(request.UserId.Trim(),
+        new Event(item.Id, item.Name, item.Location, item.PriceVnd, item.Capacity), request.Quantity);
+    try
     {
-        if (ev.AvailableTickets < request.Quantity)
-        {
-            return Results.BadRequest(new
-            {
-                message = "Not enough tickets available."
-            });
-        }
-
-        // Trừ số vé còn lại
-        ev.AvailableTickets -= request.Quantity;
-
-        // Tạo booking
-        booking = new Booking(
-            Guid.NewGuid(),
-            request.UserId,
-            request.EventId,
-            request.Quantity,
-            request.Quantity * (decimal)item.PriceVnd,
-            "Pending",
-            DateTime.UtcNow,
-            ev.Snapshot(item)
-        );
-
-        bookings.TryAdd(booking.Id, booking);
+        await using var ch = await rabbit.CreateChannelAsync(new CreateChannelOptions(true, true), ct);
+        var job = new Job(booking.Id, request.Priority);
+        await ch.BasicPublishAsync("", Bus.Requests, true, new BasicProperties { Persistent = true },
+            JsonSerializer.SerializeToUtf8Bytes(job), ct);
+        return Results.Accepted($"/bookings/{booking.Id}", booking);
     }
-
-    // Xử lý booking bất đồng bộ
-    _ = ProcessBookingAsync(
-        booking.Id,
-        bookings,
-        hub
-    );
-
-    return Results.Created(
-        $"/bookings/{booking.Id}",
-        booking
-    );
-});
-
-// GET: Chi tiết booking
-app.MapGet("/bookings/{id:guid}", (Guid id) =>
-{
-    return bookings.TryGetValue(id, out var booking)
-        ? Results.Ok(booking)
-        : Results.NotFound(new
-        {
-            message = "Booking not found."
-        });
-});
-
-// GET: Booking của người dùng
-app.MapGet("/users/{userId}/bookings", (string userId) =>
-{
-    var result = bookings.Values
-        .Where(b => b.UserId == userId)
-        .ToArray();
-
-    return Results.Ok(result);
-});
-
-// SignalR Hub
-app.MapHub<BookingHub>("/hubs/bookings");
-
-app.Run();
-
-
-// Xử lý booking bất đồng bộ
-static async Task ProcessBookingAsync(
-    Guid bookingId,
-    ConcurrentDictionary<Guid, Booking> bookings,
-    IHubContext<BookingHub> hub)
-{
-    // Cho Client thời gian kết nối SignalR
-    await Task.Delay(500);
-
-    await UpdateStatusAsync(
-        bookingId,
-        "Processing",
-        bookings,
-        hub
-    );
-
-    await Task.Delay(2000);
-
-    await UpdateStatusAsync(
-        bookingId,
-        "Confirmed",
-        bookings,
-        hub
-    );
-}
-
-
-// Cập nhật trạng thái booking
-static async Task UpdateStatusAsync(
-    Guid bookingId,
-    string status,
-    ConcurrentDictionary<Guid, Booking> bookings,
-    IHubContext<BookingHub> hub)
-{
-    if (!bookings.TryGetValue(bookingId, out var booking))
-        return;
-
-    var updated = booking with
+    catch (Exception ex)
     {
-        Status = status
-    };
+        Console.Error.WriteLine(ex.Message);
+        return Results.Json(new { booking.Id, message = "Chưa xác minh được việc gửi. Tra cứu lại mã đơn." }, statusCode: 503);
+    }
+});
 
-    bookings[bookingId] = updated;
+app.MapGet("/bookings/{id:guid}", (Guid id) =>
+    bookings.Find(id) is Booking b ? Results.Ok(b) : Results.NotFound());
+app.MapGet("/users/{userId}/bookings", (string userId) => bookings.History(userId));
 
-    // Gửi thông báo đến Client đang theo dõi booking
-    await hub.Clients
-        .Group(BookingHub.GroupName(bookingId))
-        .SendAsync(
-            "BookingStatusChanged",
-            new BookingStatusMessage(
-                bookingId,
-                status,
-                DateTime.UtcNow
-            )
-        );
-}
-
+app.MapHub<BookingHub>("/hubs/bookings");
+app.Run();
 
 static async Task<EventInfo> GetEventAsync(EventCatalog.EventCatalogClient catalog,
     int id, CancellationToken ct) =>
     await catalog.GetEventAsync(new EventRequest { Id = id },
         deadline: DateTime.UtcNow.AddSeconds(3), cancellationToken: ct);
 
-public sealed class Stock(int capacity)
-{
-    public int AvailableTickets = capacity;
-    public Event Snapshot(EventInfo item)
-    {
-        lock (this)
-            return new Event(item.Id, item.Name, item.Location, item.PriceVnd, AvailableTickets);
-    }
-}
-
-public record Event(int Id, string Name, string Location, decimal TicketPrice, int AvailableTickets);
-
-public record Booking(
-    Guid Id,
-    string UserId,
-    int EventId,
-    int Quantity,
-    decimal TotalPrice,
-    string Status,
-    DateTime CreatedAt,
-    [property: JsonIgnore] Event Event
-);
-
-public record CreateBookingRequest(
-    string UserId,
-    int EventId,
-    int Quantity
-);
-
-public record BookingStatusMessage(
-    Guid BookingId,
-    string Status,
-    DateTime UpdatedAt
-);
+public record CreateBookingRequest(string UserId, int EventId, int Quantity, int Priority = 0);
